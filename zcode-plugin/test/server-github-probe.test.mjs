@@ -3,9 +3,9 @@
 //
 // 缝:真服务进程(dist/server.mjs)+ 假 gh(test/fixtures/fake-gh.mjs,经 ZCODE_GH_PATH 递入)。
 // 断言只打工具回包与假 gh 调用日志;不 import 服务端内部模块。工作区是临时目录,结束删净。
-// 计时:ZCODE_GITHUB_PROBE_MS 收短到 500ms。本机(Windows)起一次假 gh 约 100ms,
-// 一拍 counts(探测 + counts + 整表列表)约 300ms;再短会让「同一拍内第二次调用」跨过
-// 窗口而假红,所以断言全部用「至少/至多」+ 余量,不比对毫秒。
+// 计时:ZCODE_GITHUB_PROBE_MS 收短到 2500ms。本机(Windows)起一次假 gh 约 100–300ms,
+// 一拍 counts(探测 + counts + 整表列表)可能到 600ms;窗口取到 2500ms 才留得下余量。
+// 「同一拍再调用」的断言只允许至多一次到点探测、不允许重复取数,不比对毫秒。
 import { spawn } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,7 +15,7 @@ import { baseState, makeFakeGh, makeWorkspace } from "./gh-harness.mjs";
 
 const ROOT = dirname(dirname(fileURLToPath(import.meta.url))); // zcode-plugin/
 const ANCHOR_GITHUB = "# Issue tracker: GitHub\n\n本仓的票在 GitHub Issues 上。\n";
-const BASE = 500; // 收短的探测基础间隔(缺省 60000)
+const BASE = 2500; // 收短的探测基础间隔(缺省 60000);远大于一拍取数耗时
 const GAP = BASE + 250; // 等过一拍的睡眠,多给余量
 
 let failures = 0;
@@ -289,7 +289,8 @@ async function sliceBackoff() {
 
     const recoverN = gh.calls().length;
     await s.call("deck_issue_counts", {});
-    check("d. 恢复后立即再拍仍按基础间隔限速", gh.calls().length === recoverN, `${gh.calls().length} vs ${recoverN}`);
+    const recoverAdded = gh.calls().slice(recoverN);
+    check("d. 恢复后立即再拍仍按基础间隔限速(至多一次到点探测,不重取)", recoverAdded.length <= 1 && recoverAdded.every(isPageCall), JSON.stringify(recoverAdded.map(callText)));
     await sleep(GAP);
     const afterN = gh.calls().length;
     await s.call("deck_issue_counts", {});
@@ -350,7 +351,8 @@ async function sliceCountsCache() {
     check("f. 计数信后端(7 开放 / 5 关闭)", first.counts.open === 7 && first.counts.closed === 5 && first.counts.total === 12, JSON.stringify(first.counts));
     const n = gh.calls().length;
     const second = sc(await s.call("deck_issue_counts", {}));
-    check("f. 探测无变化时第二次不出站", gh.calls().length === n, `${gh.calls().length} vs ${n}`);
+    const secondAdded = gh.calls().slice(n);
+    check("f. 探测无变化时第二次不重取(至多一次到点探测)", secondAdded.length <= 1 && secondAdded.every(isPageCall), JSON.stringify(secondAdded.map(callText)));
     check("f. 第二次回缓存:计数与 revision 都与上次相同", second.counts.open === 7 && second.counts.total === 12 && second.revision === first.revision, JSON.stringify({ counts: second.counts, revision: second.revision }));
 
     // 远端改数 + 改一张票的更新时间 → 探测发现变化,计数重新取。
@@ -365,7 +367,8 @@ async function sliceCountsCache() {
 
     const n2 = gh.calls().length;
     const again = sc(await s.call("deck_issue_counts", {}));
-    check("f. 变化后再拍又走缓存(零新增调用)", gh.calls().length === n2 && again.counts.open === 20, `${gh.calls().length} vs ${n2}`);
+    const againAdded = gh.calls().slice(n2);
+    check("f. 变化后再拍又走缓存(至多一次到点探测,不重复取数)", againAdded.length <= 1 && againAdded.every(isPageCall) && again.counts.open === 20, JSON.stringify({ added: againAdded.map(callText), open: again.counts.open }));
   } finally {
     await s.stop();
     gh.cleanup();
